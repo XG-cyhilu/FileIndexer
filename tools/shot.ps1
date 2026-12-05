@@ -12,6 +12,9 @@ param(
     [string]$RightClick = '',  # 右键菜单 "x,y"（发 WM_CONTEXTMENU）
     [string]$Tap2 = '',        # 右键之后再点 "x,y"
     [string]$Chars2 = '',      # Tap2 之后逐字 PostMessage WM_CHAR
+    [string]$Clicks2 = '',     # 收尾再点 "x,y"（真实鼠标）
+    [string]$Wheel = '',       # 滚轮 "x,y,delta"（屏幕坐标由客户坐标换算，delta 负数向下）
+    [int]$WaitAfterMs = 0,     # Clicks2 之后多等一会
     [switch]$Enter,            # Chars2 之后回车
     [switch]$CloseApp          # 截图前正常关窗（触发退出落盘）
 )
@@ -74,13 +77,34 @@ if ($h -eq [IntPtr]::Zero) {
 Start-Sleep -Milliseconds 900
 if ([XS4]::GetForegroundWindow() -ne $h) { "WARN not foreground" }
 
+if ($Wheel) {
+    foreach ($pair in $Wheel.Split(';')) {
+        $xy = $pair.Split(',')
+        if ($xy.Count -lt 3) { continue }
+        $pt = New-Object XS4+P
+        $pt.X = [int]$xy[0]; $pt.Y = [int]$xy[1]
+        [void][XS4]::ClientToScreen($h, [ref]$pt)
+        [void][XS4]::SetCursorPos($pt.X, $pt.Y)
+        Start-Sleep -Milliseconds 120
+        $delta = [int]$xy[2]
+        $wp = [IntPtr]((($delta -band 0xFFFF) -shl 16) -bor ($pt.X -band 0xFFFF))
+        [void][XS4]::PostMessage($h, 0x020A, $wp, [IntPtr](($pt.Y -shl 16) -bor ($pt.X -band 0xFFFF)))
+        Start-Sleep -Milliseconds 400
+    }
+    Start-Sleep -Milliseconds 300
+}
+
 if ($Clicks) {
+    $r0 = New-Object XS4+R
+    [void][XS4]::GetWindowRect($h, [ref]$r0)
+    "WND rect=$($r0.Left),$($r0.Top) size=$($r0.Right - $r0.Left)x$($r0.Bottom - $r0.Top)"
     foreach ($pair in $Clicks.Split(';')) {
         $xy = $pair.Split(',')
         if ($xy.Count -lt 2) { continue }
         $pt = New-Object XS4+P
         $pt.X = [int]$xy[0]; $pt.Y = [int]$xy[1]
         [void][XS4]::ClientToScreen($h, [ref]$pt)
+        "CLICK client=$($xy[0]),$($xy[1]) screen=$($pt.X),$($pt.Y)"
         [void][XS4]::SetCursorPos($pt.X, $pt.Y)
         Start-Sleep -Milliseconds 150
         [XS4]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
@@ -166,6 +190,24 @@ if ($Keys) {
     $ws.SendKeys($Keys)
     Start-Sleep -Milliseconds 1200
 }
+
+if ($Clicks2) {
+    foreach ($pair in $Clicks2.Split(';')) {
+        $xy = $pair.Split(',')
+        if ($xy.Count -lt 2) { continue }
+        $pt = New-Object XS4+P
+        $pt.X = [int]$xy[0]; $pt.Y = [int]$xy[1]
+        [void][XS4]::ClientToScreen($h, [ref]$pt)
+        [void][XS4]::SetCursorPos($pt.X, $pt.Y)
+        Start-Sleep -Milliseconds 150
+        [XS4]::mouse_event(0x0002, 0, 0, 0, [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 70
+        [XS4]::mouse_event(0x0004, 0, 0, 0, [IntPtr]::Zero)
+        Start-Sleep -Milliseconds 600
+    }
+}
+if ($WaitAfterMs -gt 0) { Start-Sleep -Milliseconds $WaitAfterMs }
+
 
 if ($CloseApp) {
     [void][XS4]::PostMessage($h, 0x0010, [IntPtr]0, [IntPtr]0)   # WM_CLOSE

@@ -26,6 +26,25 @@
 
 namespace {
 
+// 覆盖层卡片：自绘底色/描边/阴影，子项用绝对坐标摆。
+class OverlayCard : public vcui::Widget {
+public:
+    void LayoutChildren() override {
+        D2D1_RECT_F in = Content();
+        for (auto& k : Children()) {
+            if (!k->Visible) continue;
+            k->Arrange(D2D1_RECT_F{in.left + k->X, in.top + k->Y, in.left + k->X + k->W, in.top + k->Y + k->H});
+        }
+    }
+    void Paint(vcui::PaintCtx& ctx) override {
+        if (!Visible) return;
+        float r = ctx.m.radiusCard;
+        ctx.g.Shadow(fr_, r, 14.f, 6.f, D2D1_COLOR_F{0.f, 0.f, 0.f, ctx.t.dark ? .34f : .10f});
+        ctx.g.RoundRect(fr_, r, ctx.t.kp);
+        ctx.g.StrokeRect(fr_, r, ctx.t.border, 1.f);
+    }
+};
+
 constexpr UINT kTimerTick = 0xA1;    // 80ms：跑主线程队列、刷新状态、判空闲
 constexpr UINT kMsgDrop = WM_APP + 1;
 
@@ -86,7 +105,7 @@ int TimeBucket(int64_t ms) {
     return 4;
 }
 
-enum class Facet { All, Cat, Time, Size, Root, Tag };
+enum class Facet { All, Cat, Ext, Time, Size, Root, Tag };
 
 struct Row : vcui::ListRow {
     int index = -1;
@@ -111,6 +130,14 @@ struct App {
     bool tagOverlayOpen = false;
     vcui::Label* tagTitle = nullptr;
     vcui::Input* tagInput = nullptr;
+
+    // 设置面板
+    std::shared_ptr<vcui::Widget> setPanelPtr;
+    bool setOverlayOpen = false;
+    vcui::Input* setExclusions = nullptr;
+    vcui::Input* setContentMb = nullptr;
+    vcui::Input* setSkipMb = nullptr;
+    vcui::Input* setIdleMin = nullptr;
 
     // 过滤与结果
     Facet facet = Facet::All;
@@ -169,7 +196,15 @@ struct App {
     void SortResults();
     void AddSideItem(const std::wstring& title, const std::wstring& count, Facet f, int val,
                      const std::wstring& tag);
+    void AddSideRootItem(const std::wstring& title, const std::wstring& count, int rootIndex);
     void AddSideHeader(const std::wstring& text);
+
+    void ShowRootMenu(int rootIndex, float x, float y);
+    void RemoveRoot(int rootIndex);
+
+    void OpenSettings();
+    void SaveSettings();
+    void CloseSettings();
 
     void ShowMenu(int resultIndex, float x, float y);
     void OpenRecord(int resultIndex);
@@ -291,6 +326,13 @@ void App::BuildUi(vcui::Widget& body) {
     };
     top->Add(refreshBtn);
 
+    auto setBtn = std::make_shared<vcui::IconButton>(L"\uE713");
+    setBtn->W = 34.f;
+    setBtn->H = 34.f;
+    setBtn->Tooltip = L"设置";
+    setBtn->Clicked = [this] { OpenSettings(); };
+    top->Add(std::shared_ptr<vcui::Widget>(setBtn));
+
     page->Add(top);
 
     // 中部：侧栏 + 结果
@@ -299,7 +341,8 @@ void App::BuildUi(vcui::Widget& body) {
 
     sideScroll = new vcui::ScrollView();
     auto sidePtr = std::shared_ptr<vcui::ScrollView>(sideScroll);
-    sideScroll->W = 238.f;
+    sideScroll->W = 196.f;
+    sideScroll->Grow = 0.f;   // ScrollView 构造里默认 Grow=1，会把 Width 撑掉
     sideScroll->PL = 8.f; sideScroll->PR = 4.f; sideScroll->PT = 4.f; sideScroll->PB = 8.f;
     sideBox = new vcui::Stack(vcui::Stack::Col, 1.f);
     auto sideBoxPtr = std::shared_ptr<vcui::Stack>(sideBox);
@@ -307,8 +350,14 @@ void App::BuildUi(vcui::Widget& body) {
     sideScroll->Add(sideBoxPtr);
     mid->Add(sidePtr);
 
+    auto sep = std::make_shared<vcui::Divider>();
+    sep->Vertical = true;
+    mid->Add(sep);
+
     auto right = vcui::VBox(0.f);
     right->Grow = 1.f;
+    right->PL = 18.f;   // 与侧栏拉开一点距离
+    right->PR = 14.f;
 
     list = new vcui::VirtualList();
     auto listPtr = std::shared_ptr<vcui::VirtualList>(list);
@@ -398,6 +447,65 @@ void App::BuildUi(vcui::Widget& body) {
     auto hintPtr = std::shared_ptr<vcui::Label>(hint);
     bottom->Add(hintPtr);
     page->Add(bottom);
+
+    // 设置面板（覆盖层，默认隐藏）
+    {
+        const float kPad = 20.f, kW = 600.f, kH = 276.f;
+        auto card = new OverlayCard();
+        card->W = kW; card->H = kH;
+        card->PL = card->PR = card->PT = card->PB = kPad;
+        card->Visible = false;
+        setPanelPtr = std::shared_ptr<vcui::Widget>(card);
+
+        auto put = [card](const std::shared_ptr<vcui::Widget>& w, float x, float y, float ww, float hh) {
+            w->X = x; w->Y = y; w->W = ww; w->H = hh;
+            card->Add(w);
+            return w;
+        };
+
+        put(std::make_shared<vcui::Label>(L"设置", 15.f, 600), 0, 0, 240, 22);
+        put(std::make_shared<vcui::Label>(L"保存后立即生效；排除名单与体积阈值在下一次扫描时起作用", 11.f, 400), 0,
+            26, 560, 18);
+
+        put(std::make_shared<vcui::Label>(L"排除名单", 12.f, 400), 0, 62, 76, 30);
+        auto ex = std::make_shared<vcui::Input>(L"多个用逗号分隔，例如 .git, node_modules");
+        setExclusions = ex.get();
+        ex->H = 34.f;
+        put(ex, 84, 58, 476, 34);
+
+        put(std::make_shared<vcui::Label>(L"正文上限 MB", 12.f, 400), 0, 108, 170, 18);
+        put(std::make_shared<vcui::Label>(L"跳过大文件 MB", 12.f, 400), 190, 108, 170, 18);
+        put(std::make_shared<vcui::Label>(L"空闲落盘 分钟", 12.f, 400), 380, 108, 170, 18);
+
+        auto cm = std::make_shared<vcui::Input>(L"2");
+        setContentMb = cm.get();
+        cm->CharFilter = [](wchar_t c) { return c >= L'0' && c <= L'9'; };
+        cm->MaxLength = 5;
+        put(cm, 0, 128, 150, 34);
+
+        auto sk = std::make_shared<vcui::Input>(L"50");
+        setSkipMb = sk.get();
+        sk->CharFilter = [](wchar_t c) { return c >= L'0' && c <= L'9'; };
+        sk->MaxLength = 6;
+        put(sk, 190, 128, 150, 34);
+
+        auto id = std::make_shared<vcui::Input>(L"20");
+        setIdleMin = id.get();
+        id->CharFilter = [](wchar_t c) { return c >= L'0' && c <= L'9'; };
+        id->MaxLength = 4;
+        put(id, 380, 128, 150, 34);
+
+        put(std::make_shared<vcui::Label>(L"排除名单按目录名 / 文件名匹配，忽略大小写；超过体积上限的文件只记元数据、不读正文",
+                                          11.f, 400),
+            0, 178, 560, 18);
+
+        auto cancelBtn = std::make_shared<vcui::Button>(L"关闭");
+        cancelBtn->Clicked = [this] { CloseSettings(); };
+        put(cancelBtn, 400, 222, 76, 32);
+        auto saveBtn = std::make_shared<vcui::Button>(L"保存");
+        saveBtn->Clicked = [this] { SaveSettings(); };
+        put(saveBtn, 484, 222, 76, 32);
+    }
 }
 
 void App::AttachWindow() {
@@ -553,6 +661,7 @@ bool App::PassFilter(const Record& r) const {
     switch (facet) {
     case Facet::All: return true;
     case Facet::Cat: return (int)r.cat == facetVal;
+    case Facet::Ext: return IEquals(r.ext, facetTag);
     case Facet::Time: return TimeBucket(r.mtimeMs) == facetVal;
     case Facet::Size:
         if (facetVal == 1) return r.size >= 100ull * 1024 * 1024;
@@ -745,6 +854,37 @@ void App::AddSideItem(const std::wstring& title, const std::wstring& count, Face
     sideBox->Add(row);
 }
 
+void App::AddSideRootItem(const std::wstring& title, const std::wstring& count, int rootIndex) {
+    auto box = std::make_shared<vcui::Stack>(vcui::Stack::Row, 2.f);
+    box->H = 34.f;
+    auto row = std::make_shared<vcui::ListRow>(title, L"", count);
+    row->Grow = 1.f;
+    row->H = 34.f;
+    row->Selected = (facet == Facet::Root && facetVal == rootIndex);
+    row->Tooltip = L"左键只看这个目录，右键可移除";
+    row->Clicked = [this, rootIndex] {
+        facet = Facet::Root;
+        facetVal = rootIndex;
+        facetTag.clear();
+        Touch();
+        RebuildSidebar();
+        RunSearch();
+    };
+    row->RightClicked = [this, rootIndex](float x, float y) { ShowRootMenu(rootIndex, x, y); };
+    box->Add(std::shared_ptr<vcui::Widget>(row));
+
+    auto del = std::make_shared<vcui::IconButton>(L"\uE74D");
+    del->W = 26.f;
+    del->H = 26.f;
+    del->Tooltip = L"从收录中移除";
+    vcui::IconButton* rawDel = del.get();
+    (void)rawDel;
+    del->Clicked = [this, rootIndex] { RemoveRoot(rootIndex); };
+    box->Add(std::shared_ptr<vcui::Widget>(del));
+
+    sideBox->Add(std::shared_ptr<vcui::Widget>(box));
+}
+
 void App::RebuildSidebar() {
     if (!sideBox) return;
     sideBox->Clear();
@@ -754,6 +894,7 @@ void App::RebuildSidebar() {
     size_t timeN[5] = {};
     size_t bigN = 0, smallN = 0;
     std::vector<size_t> rootN(store.roots.size(), 0);
+    std::vector<std::pair<std::wstring, size_t>> extN;
     std::vector<std::pair<std::wstring, size_t>> tags;
     uint64_t totalBytes = 0;
 
@@ -764,6 +905,13 @@ void App::RebuildSidebar() {
         if (r.size < 10ull * 1024) ++smallN;
         if (r.root >= 0 && r.root < (int)rootN.size()) rootN[r.root]++;
         totalBytes += r.size;
+        {
+            bool found = false;
+            for (auto& kv : extN) {
+                if (kv.first == r.ext) { kv.second++; found = true; break; }
+            }
+            if (!found) extN.emplace_back(r.ext, 1);
+        }
         for (const auto& t : r.tags) {
             bool found = false;
             for (auto& kv : tags) {
@@ -773,8 +921,32 @@ void App::RebuildSidebar() {
         }
     }
 
+    std::sort(extN.begin(), extN.end(), [](const auto& a, const auto& b) {
+        if (a.second != b.second) return a.second > b.second;
+        return a.first < b.first;
+    });
+
     AddSideHeader(L"全部");
     AddSideItem(L"所有文件", Thousands(total), Facet::All, 0, L"");
+
+    if (!extN.empty()) {
+        AddSideHeader(L"后缀");
+        size_t shown = 0;
+        for (const auto& e : extN) {
+            if (shown >= 14) break;
+            std::wstring label = e.first.empty() ? L"无后缀" : (L"." + e.first);
+            AddSideItem(label, Thousands(e.second), Facet::Ext, 0, e.first);
+            ++shown;
+        }
+        if (extN.size() > shown) {
+            auto more = std::make_shared<vcui::Label>(
+                L"其余 " + Thousands(extN.size() - shown) + L" 种后缀未列出", 11.f, 400);
+            more->PL = 10.f;
+            more->MT = 2.f;
+            more->Color = surface ? surface->Th().t.text3 : D2D1_COLOR_F{0, 0, 0, 0};
+            sideBox->Add(more);
+        }
+    }
 
     AddSideHeader(L"类别");
     for (int c = 1; c <= 6; ++c) {
@@ -797,7 +969,7 @@ void App::RebuildSidebar() {
         for (size_t i = 0; i < store.roots.size(); ++i) {
             std::wstring name = xgfs::FileName(store.roots[i]);
             if (name.empty()) name = store.roots[i];
-            AddSideItem(name, Thousands(rootN[i]), Facet::Root, (int)i, L"");
+            AddSideRootItem(name, Thousands(rootN[i]), (int)i);
         }
     }
 
@@ -968,6 +1140,149 @@ void App::CloseTagPanel() {
         tagOverlayOpen = false;
     }
     if (surface) surface->Invalidate();
+    Touch();
+}
+
+void App::ShowRootMenu(int rootIndex, float x, float y) {
+    if (rootIndex < 0 || rootIndex >= (int)store.roots.size()) return;
+    auto menu = std::make_shared<vcui::Menu>();
+    menu->Items = {
+        {L"只看这个目录", L"\uE8B7", L""},
+        {L"从收录中移除", L"\uE74D", L"", false, false, true},
+    };
+    menu->Chosen = [this, rootIndex](int k) {
+        if (k == 0) {
+            facet = Facet::Root;
+            facetVal = rootIndex;
+            facetTag.clear();
+            RebuildSidebar();
+            RunSearch();
+            Touch();
+        } else if (k == 1) {
+            RemoveRoot(rootIndex);
+        }
+    };
+    vcui::Menu::Open(menu, sideScroll, x, y);
+}
+
+void App::RemoveRoot(int rootIndex) {
+    if (rootIndex < 0 || rootIndex >= (int)store.roots.size()) return;
+    std::wstring name = xgfs::FileName(store.roots[rootIndex]);
+    if (name.empty()) name = store.roots[rootIndex];
+
+    size_t dropped = 0;
+    std::vector<Record> keep;
+    keep.reserve(store.records.size());
+    for (auto& r : store.records) {
+        if (r.root == rootIndex) {
+            ++dropped;
+            continue;
+        }
+        if (r.root > rootIndex) --r.root;
+        keep.push_back(std::move(r));
+    }
+    store.records.swap(keep);
+    store.roots.erase(store.roots.begin() + rootIndex);
+
+    if (facet == Facet::Root) {
+        if (facetVal == rootIndex) {
+            facet = Facet::All;
+            facetVal = 0;
+            facetTag.clear();
+        } else if (facetVal > rootIndex) {
+            --facetVal;
+        }
+    }
+
+    MarkDirty();
+    SaveCache();
+    RebuildSidebar();
+    RunSearch();
+    Flash(L"已移除收录目录：" + name + L"（含 " + Thousands(dropped) + L" 个文件）");
+    Touch();
+}
+
+// ---------------- 设置 ----------------
+
+void App::OpenSettings() {
+    if (!setPanelPtr) return;
+    if (setExclusions) {
+        std::wstring join;
+        for (size_t i = 0; i < store.settings.exclusions.size(); ++i) {
+            if (i) join += L", ";
+            join += store.settings.exclusions[i];
+        }
+        setExclusions->Text = join;
+    }
+    if (setContentMb)
+        setContentMb->Text = std::to_wstring(store.settings.contentMaxBytes / (1024ull * 1024ull));
+    if (setSkipMb) setSkipMb->Text = std::to_wstring(store.settings.skipBytes / (1024ull * 1024ull));
+    if (setIdleMin) setIdleMin->Text = std::to_wstring(store.settings.idleMinutes);
+
+    D2D1_SIZE_F cs = surface->ClientSize();
+    setPanelPtr->W = 600.f;
+    setPanelPtr->H = 276.f;
+    setPanelPtr->X = (cs.width - setPanelPtr->W) * .5f;
+    setPanelPtr->Y = (cs.height - setPanelPtr->H) * .42f;
+    setPanelPtr->Visible = true;
+    if (!setOverlayOpen) {
+        surface->AddOverlay(setPanelPtr);
+        setOverlayOpen = true;
+    }
+    surface->Invalidate();
+    Touch();
+}
+
+void App::CloseSettings() {
+    if (setPanelPtr) setPanelPtr->Visible = false;
+    if (setOverlayOpen && surface) {
+        surface->RemoveOverlay(setPanelPtr.get());
+        setOverlayOpen = false;
+    }
+    if (surface) surface->Invalidate();
+    Touch();
+}
+
+void App::SaveSettings() {
+    auto num = [](const std::wstring& s, int64_t defVal, int64_t lo, int64_t hi) -> int64_t {
+        if (s.empty()) return defVal;
+        wchar_t* end = nullptr;
+        long long v = wcstoll(s.c_str(), &end, 10);
+        if (end == s.c_str()) return defVal;
+        if (v < lo) v = lo;
+        if (v > hi) v = hi;
+        return v;
+    };
+
+    if (setExclusions) {
+        std::vector<std::wstring> ex;
+        std::wstring cur;
+        auto flush = [&] {
+            size_t b = cur.find_first_not_of(L" \t");
+            size_t e = cur.find_last_not_of(L" \t");
+            if (b != std::wstring::npos) {
+                std::wstring item = Lower(cur.substr(b, e - b + 1));
+                if (!item.empty()) ex.push_back(item);
+            }
+            cur.clear();
+        };
+        for (wchar_t c : setExclusions->Text) {
+            // 空格不算分隔符：目录名本身可能带空格（System Volume Information）
+            if (c == L',' || c == L'，' || c == L';' || c == L'；' || c == L'、') flush();
+            else cur.push_back(c);
+        }
+        flush();
+        store.settings.exclusions = ex;
+    }
+    if (setContentMb)
+        store.settings.contentMaxBytes = (uint64_t)num(setContentMb->Text, 2, 1, 4096) * 1024ull * 1024ull;
+    if (setSkipMb) store.settings.skipBytes = (uint64_t)num(setSkipMb->Text, 50, 0, 1024 * 1024) * 1024ull * 1024ull;
+    if (setIdleMin) store.settings.idleMinutes = (int)num(setIdleMin->Text, 20, 1, 1440);
+
+    MarkDirty();
+    SaveCache();
+    CloseSettings();
+    Flash(L"设置已保存，下次扫描生效");
     Touch();
 }
 
