@@ -1,6 +1,6 @@
 param(
-    [string]$Exe = 'C:\Users\XG\Doubao\chats\2026-12-05\new-chat\FileIndexer\build\bin\FileIndexer.exe',
-    [string]$Out = 'C:\Users\XG\Doubao\chats\2026-12-05\new-chat\FileIndexer\shots\shot.png',
+    [string]$Exe = 'D:\XGstudio\FileIndexer\build\bin\FileIndexer.exe',
+    [string]$Out = 'D:\XGstudio\FileIndexer\shots\shot.png',
     [int]$WaitMs = 3000,
     [switch]$Keep,
     [string]$TitleLike = '',
